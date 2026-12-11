@@ -1,4 +1,6 @@
-name: CI Test
+name: test
+
+# The old test workflow listed the files with ls/head and called that a test.
 
 on:
   push:
@@ -6,20 +8,26 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  smoke:
+    name: smoke (${{ matrix.image }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - openwrt/rootfs:x86-64
+          - openwrt/rootfs:x86-64-23.05.5
     steps:
       - uses: actions/checkout@v4
-      - name: List files
-        run: ls -la
-      - name: Show contents
-        run: |
-          echo "=== glinet-vlan-qos.sh ==="
-          head -5 glinet-vlan-qos.sh
-          echo ""
-          echo "=== glinet-vlan-qos-setup.sh ==="
-          head -5 glinet-vlan-qos-setup.sh
-          echo ""
-          echo "=== install.sh ==="
-          cat install.sh
+
+      - name: Pull the busybox image
+        run: docker pull '${{ matrix.image }}'
+
+      - name: Smoke tests in busybox ash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: sh tests/smoke.sh
