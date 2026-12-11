@@ -3,19 +3,45 @@
 # WAN-rooted HTB + optional bridge shaping + SQM mode
 # GPLv3 - see LICENSE
 
-set -euo pipefail
+# No pipefail: the pipelines here feed from `ip` into `needle-in-haystack` tools,
+# and a short reader closing the pipe would turn a successful query into a fatal
+# SIGPIPE. `set -u` catches the unset-variable class of bug that actually bites.
+set -eu
+
+VERSION="1.1.0"
 
 MAIN_SCRIPT="/usr/local/sbin/glinet-vlan-qos.sh"
 CONF_FILE="/etc/gl-qos-vlan.conf"
+# Where interfaces come from. Overridable so the tests can present a fake set of
+# bridges without a router.
+NET_DIR="${NET_DIR:-/sys/class/net}"
 LOG_TAG="gl-qos"
 MODEL=""
-USE_U32_FILTERS=0
 WAN_IF="eth0"
 WAN_BW_UP=0
-WAN_BW_DOWN=0
 QOS_MODE="qos"
 PERSISTENT=0
 CAKE_ENABLE=1
+
+usage() {
+  cat <<EOF
+glinet-vlan-qos $VERSION - per-VLAN QoS for GL.iNet routers
+
+Usage: $0 <command>
+
+Commands:
+  start       apply QoS/SQM using /etc/gl-qos-vlan.conf
+  stop        remove qdiscs, filters and nft table
+  restart     stop then apply
+  status      show model, WAN, qdiscs, classes and nft rules
+  detect      detect the model and list the bridges that would be shaped
+  detect-vlans  list bridges/interfaces without touching traffic
+  uninstall   stop shaping and remove persistence hooks and scripts
+  version     print the version
+
+Config: $CONF_FILE
+EOF
+}
 
 log_info() { logger -t "$LOG_TAG" -p info "INFO: $*"; }
 log_err() { logger -t "$LOG_TAG" -p err "ERR: $*"; echo "ERR: $*" >&2; }
@@ -23,55 +49,72 @@ log_err() { logger -t "$LOG_TAG" -p err "ERR: $*"; echo "ERR: $*" >&2; }
 has_tc() { command -v tc >/dev/null 2>&1; }
 has_nft() { command -v nft >/dev/null 2>&1; }
 
+require_tc() {
+  has_tc && return 0
+  log_err "tc is not installed; install it first: opkg update && opkg install tc-full kmod-sched-cake"
+  return 1
+}
+
 # ---------- Model detection ----------
 detect_model() {
   local board
   if [ -n "${QOS_MODEL:-}" ] && [ "${QOS_MODEL}" != "unknown" ]; then
     MODEL="$QOS_MODEL"
-    USE_U32_FILTERS=0
-    case "$MODEL" in
-      flint3|flint3e|slate7|slate7pro|beryl7) USE_U32_FILTERS=1 ;;
-    esac
     echo "Configured model: $MODEL"
     return 0
   fi
-  board=$(cat /etc/board.json 2>/dev/null || echo '{}')
+  # BOARD_FILE is overridable for the tests; the mappings follow the table in
+  # wiki/Supported-Models.md. The previous table mixed BE3600 (Slate 7) up with
+  # Flint 3 (BE9300), so two models were reported under the wrong name.
+  board=$(cat "${BOARD_FILE:-/etc/board.json}" 2>/dev/null || echo '{}')
   case "$board" in
-    *'"glinet,gl-be14000"'*|*'"glinet,gl-mt6000"'*) MODEL="flint2"; USE_U32_FILTERS=0 ;;
-    *'"qcom,ipq5332-ap-mi01.6"'*) MODEL="flint3"; USE_U32_FILTERS=1 ;;
-    *'"glinet,gl-be3600"'*) MODEL="flint3"; USE_U32_FILTERS=1 ;;
-    *'"glinet,gl-be10000"'*) MODEL="flint2"; USE_U32_FILTERS=0 ;;
-    *'"glinet,gl-mt3600be"'*) MODEL="flint2"; USE_U32_FILTERS=0 ;;
-    *'"qcom,ipq5332-ap-mi04.1-v1"'*) MODEL="flint3"; USE_U32_FILTERS=1 ;;
-    *) MODEL="unknown"; USE_U32_FILTERS=0 ;;
+    *'"glinet,gl-be9300"'*) MODEL="flint3" ;;
+    *'"glinet,gl-mt6000"'*) MODEL="flint2" ;;
+    *'"glinet,gl-be14000"'*) MODEL="flint4" ;;
+    *'"glinet,gl-be3600"'*) MODEL="slate7" ;;
+    *'"glinet,gl-be10000"'*) MODEL="slate7pro" ;;
+    *'"glinet,gl-mt3600be"'*) MODEL="beryl7" ;;
+    *'"glinet,gl-be6500"'*) MODEL="flint3e" ;;
+    # Boards that only carry the SoC string are Flint 3 hardware.
+    *'"qcom,ipq5332-ap-mi01.6"'*|*'"qcom,ipq5332-ap-mi04.1-v1"'*) MODEL="flint3" ;;
+    *) MODEL="unknown" ;;
   esac
   echo "Detected model: $MODEL"
 }
 
 # ---------- Config loading ----------
 load_config() {
+  # shellcheck disable=SC1090  # path is fixed above; shellcheck cannot follow a source
   [ -f "$CONF_FILE" ] && . "$CONF_FILE" || true
   : "${WAN_BW_UP:=0}"
-  : "${WAN_BW_DOWN:=0}"
   : "${QOS_LAN_BW_UP:=200000}"
-  : "${QOS_LAN_BW_DOWN:=500000}"
   : "${QOS_IOT_BW_UP:=100000}"
-  : "${QOS_IOT_BW_DOWN:=200000}"
   : "${QOS_GUEST_BW_UP:=100000}"
-  : "${QOS_GUEST_BW_DOWN:=200000}"
   : "${QOS_TAILSCALE_BW_UP:=200000}"
-  : "${QOS_TAILSCALE_BW_DOWN:=500000}"
   : "${QOS_MODE:=qos}"
   : "${CAKE_ENABLE:=1}"
   : "${PERSISTENT:=0}"
+  # A hand-edited config with a typo used to reach `[ -gt ]` and abort the run
+  # with "bad number"; fall back to zero and say so instead.
+  # Only the upload ceiling is enforced: shaping happens on egress (WAN and the
+  # bridge towards clients). There is no ingress/IFB path, so the *_BW_DOWN keys
+  # in older configs are read and ignored, not silently honoured.
+  val=""
+  for v in WAN_BW_UP QOS_LAN_BW_UP QOS_IOT_BW_UP QOS_GUEST_BW_UP QOS_TAILSCALE_BW_UP; do
+    eval "val=\${$v}"
+    case "$val" in
+      ''|*[!0-9]*) log_err "$v is not a whole number (\"$val\"); using 0"; eval "$v=0" ;;
+    esac
+  done
 }
 
 # ---------- WAN detection ----------
 detect_wan() {
   local def
-  def=$(ip route show default 2>/dev/null | head -n1 | awk '{print $5}')
+  # One reader, no `head`: a short reader closes the pipe and `ip` dies of SIGPIPE.
+  def=$(ip -4 route show default 2>/dev/null | awk 'NR==1 {print $5}')
   [ -n "$def" ] && WAN_IF="$def"
-  [ -d "/sys/class/net/$WAN_IF" ] || WAN_IF="eth0"
+  [ -d "$NET_DIR/$WAN_IF" ] || WAN_IF="eth0"
   echo "WAN interface: $WAN_IF"
 }
 
@@ -104,32 +147,6 @@ add_fw_filter() {
     log_err "Failed to add fw filter mark $mark on $dev"
 }
 
-# ---------- Dynamic bridge discovery ----------
-# Discover all bridge interfaces and map them to VLAN classes.
-# Each bridge gets a unique fwmark (0x10, 0x20, 0x30, ...).
-# VLAN priority is configurable via config file (QOS_PRIO_<NAME>), defaulting by order.
-discover_bridges() {
-  local idx=0
-  local br
-  for br in /sys/class/net/br-*; do
-    [ -d "$br" ] || continue
-    br=$(basename "$br")
-    # Skip IFB devices (e.g., br-lan-ifb) — they're for traffic mirroring, not QoS
-    case "$br" in
-      *-ifb) continue ;;
-    esac
-    idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))  # 0x10, 0x20, 0x30, ...
-    echo "${br} ${mark}"
-  done
-  # Add tailscale0 if present
-  if [ -d /sys/class/net/tailscale0 ]; then
-    idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))
-    echo "tailscale0 ${mark}"
-  fi
-}
-
 # ---------- nft classification ----------
 setup_nft() {
   has_nft || return 0
@@ -142,7 +159,7 @@ setup_nft() {
 
   # Dynamically add rules for all discovered bridges
   local idx=0
-  for br in /sys/class/net/br-*; do
+  for br in "$NET_DIR"/br-*; do
     [ -d "$br" ] || continue
     br=$(basename "$br")
     idx=$((idx + 1))
@@ -152,7 +169,7 @@ setup_nft() {
   done
 
   # Add tailscale0 if present
-  if [ -d /sys/class/net/tailscale0 ]; then
+  if [ -d "$NET_DIR/tailscale0" ]; then
     idx=$((idx + 1))
     local mark=$((16 + (idx - 1) * 16))
     nft "add rule inet gl-qos mangle_prerouting iifname \"tailscale0\" meta mark set $mark" 2>/dev/null || true
@@ -169,22 +186,39 @@ stop_qos() {
   detect_wan
   tc qdisc del dev "$WAN_IF" root 2>/dev/null || true
   # Dynamically clean up all discovered bridges
-  for br in /sys/class/net/br-*; do
-    [ -d "$br" ] || continue
-    br=$(basename "$br")
+  for br in $(list_bridges); do
     tc qdisc del dev "$br" root 2>/dev/null || true
   done
-  [ -d /sys/class/net/tailscale0 ] && tc qdisc del dev tailscale0 root 2>/dev/null || true
   has_nft && nft delete table inet gl-qos 2>/dev/null || true
   log_info "Stopped QoS on $WAN_IF"
+}
+
+# ---------- Bridge list ----------
+# Canonical order, so fwmarks and class ids are stable across boots and match the
+# documentation: br-lan, br-iot, br-guest, tailscale0, then any other bridge
+# alphabetically. IFB devices are egress shapers, not client networks, so they are
+# skipped - the old loops counted them and shifted every mark.
+list_bridges() {
+  for name in br-lan br-iot br-guest tailscale0; do
+    [ -d "$NET_DIR/$name" ] || continue
+    echo "$name"
+  done
+  for dir in "$NET_DIR"/br-*; do
+    [ -d "$dir" ] || continue
+    name=$(basename "$dir")
+    case "$name" in
+      *-ifb|br-lan|br-iot|br-guest) continue ;;
+    esac
+    echo "$name"
+  done
 }
 
 # ---------- Get bandwidth config for a bridge ----------
 # Maps bridge names to config variables, with sensible defaults.
 # Custom bridges default to lan-like bandwidth.
-# Returns: "up_bw down_bw priority"
+# Returns: "up_bw priority"
 get_bw_config() {
-  local br="$1" config_name up_bw down_bw prio
+  local br="$1" config_name up_bw prio
   case "$br" in
     br-lan|lan) config_name="LAN" ;;
     br-iot|iot) config_name="IOT" ;;
@@ -194,13 +228,17 @@ get_bw_config() {
     *) config_name=$(echo "$br" | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
   esac
 
+  # Interface names come from the kernel, which allows characters that would be
+  # syntax once the name is interpolated into eval. Keep [A-Z0-9_] only.
+  case "$config_name" in
+    ''|*[!A-Z0-9_]*) config_name="CUSTOM" ;;
+  esac
+
   eval "up_bw=\${QOS_${config_name}_BW_UP:-}"
-  eval "down_bw=\${QOS_${config_name}_BW_DOWN:-}"
   eval "prio=\${QOS_PRIO_${config_name}:-}"
 
   # Defaults if not set
   [ -z "$up_bw" ] && up_bw=200000
-  [ -z "$down_bw" ] && down_bw=500000
   [ -z "$prio" ] && {
     case "$config_name" in
       LAN|TAILSCALE) prio=1 ;;
@@ -209,70 +247,54 @@ get_bw_config() {
     esac
   }
 
-  echo "$up_bw $down_bw $prio"
+  echo "$up_bw $prio"
 }
 
 # ---------- WAN-rooted QoS ----------
 apply_wan_rooted_qos() {
   local action="$1"
+  require_tc || return 1
   [ "$WAN_BW_UP" -gt 0 ] || { log_err "WAN_BW_UP not set; cannot apply WAN-rooted QoS"; return 1; }
 
   case "$action" in
     start|restart)
       stop_qos || true
-      log_info "Applying WAN-rooted QoS on $WAN_IF up=${WAN_BW_UP} down=${WAN_BW_DOWN} mode=$QOS_MODE model=$MODEL"
+      log_info "Applying WAN-rooted QoS on $WAN_IF upload=${WAN_BW_UP}kbit mode=$QOS_MODE model=$MODEL"
       detect_wan
       setup_nft
 
-      # Root on WAN egress
-      add_qdisc_htb "$WAN_IF" 1 10
+      # Root on WAN egress. The default points at the root class (1:1), which
+      # exists; pointing it at an undeclared class silently loses unmarked traffic.
+      add_qdisc_htb "$WAN_IF" 1 1
       add_htb_class "$WAN_IF" 1: 1:1 "$WAN_BW_UP" "$WAN_BW_UP" 1500 1
 
-      # Dynamically create per-bridge TC classes
+      # One ordered pass: fwmark and class id both derive from the position, so
+      # br-lan is 0x10 / 1:10, br-iot 0x20 / 1:20, and so on.
       local idx=0
-      local br mark bw_data up_bw down_bw prio classid classid_dec bridge_handle
-      for br in /sys/class/net/br-*; do
-        [ -d "$br" ] || continue
-        br=$(basename "$br")
+      local br mark bw_data up_bw prio classid bridge_handle
+      for br in $(list_bridges); do
         idx=$((idx + 1))
-        mark=$((16 + (idx - 1) * 16))
+        mark=$((idx * 16))
         bw_data=$(get_bw_config "$br")
         up_bw=$(echo "$bw_data" | awk '{print $1}')
-        down_bw=$(echo "$bw_data" | awk '{print $2}')
-        prio=$(echo "$bw_data" | awk '{print $3}')
-
-        local classid="1:$(printf '%x' $((10 + idx * 10)))"
-        local classid_dec=$((10 + idx * 10))
+        prio=$(echo "$bw_data" | awk '{print $2}')
+        classid=$(printf '1:%x' "$mark")
 
         add_htb_class "$WAN_IF" 1:1 "$classid" "$up_bw" "$WAN_BW_UP" 1500 "$prio"
-        add_fw_filter "$WAN_IF" 1: "$classid_dec" "$mark" "$classid"
-        add_cake_leaf "$WAN_IF" "$classid" "$classid_dec" "besteffort triple-isolate"
+        add_fw_filter "$WAN_IF" 1: "$mark" "$mark" "$classid"
+        add_cake_leaf "$WAN_IF" "$classid" "$mark" "besteffort triple-isolate"
       done
 
-      # Tailscale class
-      if [ -d /sys/class/net/tailscale0 ]; then
-        idx=$((idx + 1))
-        mark=$((16 + (idx - 1) * 16))
-        bw_data=$(get_bw_config "tailscale0")
-        up_bw=$(echo "$bw_data" | awk '{print $1}')
-        prio=$(echo "$bw_data" | awk '{print $3}')
-        local classid="1:$(printf '%x' $((10 + idx * 10)))"
-        local classid_dec=$((10 + idx * 10))
-        add_htb_class "$WAN_IF" 1:1 "$classid" "$up_bw" "$WAN_BW_UP" 1500 "$prio"
-        add_fw_filter "$WAN_IF" 1: "$classid_dec" "$mark" "$classid"
-        add_cake_leaf "$WAN_IF" "$classid" "$classid_dec" "besteffort triple-isolate"
-      fi
-
-      # Optional bridge-level shaping
+      # Bridge-level shaping, bridges only (tailscale0 is not a bridge and its
+      # egress is already shaped by the WAN class above).
       idx=0
-      for br in /sys/class/net/br-*; do
-        [ -d "$br" ] || continue
-        br=$(basename "$br")
+      for br in $(list_bridges); do
+        case "$br" in br-*) ;; *) continue ;; esac
         idx=$((idx + 1))
         bw_data=$(get_bw_config "$br")
         up_bw=$(echo "$bw_data" | awk '{print $1}')
         bridge_handle=$((2 + idx))
-        add_qdisc_htb "$br" "${bridge_handle}:" 10
+        add_qdisc_htb "$br" "${bridge_handle}:" 1
         add_htb_class "$br" "${bridge_handle}:1" "${bridge_handle}:10" "$up_bw" "$WAN_BW_UP" 1500 1
         add_cake_leaf "$br" "${bridge_handle}:10" 10 "besteffort"
       done
@@ -288,9 +310,10 @@ apply_sqm() {
   local action="$1"
   case "$action" in
     start|restart)
+      require_tc || return 1
       stop_qos || true
       [ "$WAN_BW_UP" -gt 0 ] || { log_err "WAN_BW_UP not set for SQM"; return 1; }
-      log_info "Applying SQM CAKE diffserv on $WAN_IF at $WAN_BW_UP/$WAN_BW_DOWN kbit"
+      log_info "Applying SQM CAKE diffserv on $WAN_IF at $WAN_BW_UP kbit"
       detect_wan
       local bw="${WAN_BW_UP}kbit"
       tc qdisc add dev "$WAN_IF" root cake bandwidth "$bw" ethernet diffserv3 2>/dev/null || \
@@ -320,64 +343,68 @@ status() {
   echo "Model: $MODEL"
   echo "WAN: $WAN_IF"
   echo "WAN_BW_UP: $WAN_BW_UP kbit"
-  echo "WAN_BW_DOWN: $WAN_BW_DOWN kbit"
+  echo "Ingress: not shaped (egress only)"
   echo "--- tc qdisc ---"
   tc qdisc show dev "$WAN_IF" 2>/dev/null || true
   echo "--- Discovered bridges ---"
-  local idx=0
-  for br in /sys/class/net/br-*; do
-    [ -d "$br" ] || continue
-    br=$(basename "$br")
+  local idx=0 mark
+  for br in $(list_bridges); do
     idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))
-    echo "  $br (mark: 0x$(printf '%x' "$mark"))"
+    mark=$((idx * 16))
+    bw_data=$(get_bw_config "$br")
+    echo "  $br (fwmark: 0x$(printf '%x' "$mark"), class 1:$(printf '%x' "$mark"), $bw_data kbit/prio)"
     tc qdisc show dev "$br" 2>/dev/null || true
   done
   echo "--- nft ---"
-  has_nft && nft list table inet gl-qos 2>/dev/null || echo "nft not present"
+  if has_nft; then
+    nft list table inet gl-qos 2>/dev/null || echo "nft present, no gl-qos table (QoS not applied)"
+  else
+    echo "nft not present"
+  fi
 }
 
 # ---------- Detect VLANs / bridges ----------
 detect_vlans() {
   echo "=== Detected Bridges / VLANs ==="
-  echo "Discovered via /sys/class/net/br-* and tailscale0:"
-  local idx=0
-  local found=0
-  for br in /sys/class/net/br-*; do
-    [ -d "$br" ] || continue
-    br=$(basename "$br")
+  echo "Discovered via $NET_DIR:"
+  local idx=0 found=0 mark
+  for br in $(list_bridges); do
     idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))
+    mark=$((idx * 16))
     echo "  $br (fwmark: 0x$(printf '%x' "$mark"))"
     found=1
   done
-  if [ -d /sys/class/net/tailscale0 ]; then
-    idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))
-    echo "  tailscale0 (fwmark: 0x$(printf '%x' "$mark"))"
-    found=1
-  fi
   [ "$found" -eq 0 ] && echo "  (no bridges found)"
   echo ""
 
   echo "=== All network interfaces ==="
-  for iface in /sys/class/net/*; do
+  for iface in "$NET_DIR"/*; do
     iface=$(basename "$iface")
-    if [ -d "/sys/class/net/$iface/bridge" ] 2>/dev/null; then
+    if [ -d "$NET_DIR/$iface/bridge" ] 2>/dev/null; then
       echo "  $iface (bridge)"
     fi
   done | sort -u
 }
 install() {
-  command install -m 0755 "$MAIN_SCRIPT" /usr/local/sbin/glinet-vlan-qos.sh
-  log_info "Installed $MAIN_SCRIPT to /usr/local/sbin/glinet-vlan-qos.sh"
+  local src
+  src="$(dirname "$0")/glinet-vlan-qos.sh"
+  if [ "$(readlink -f "$src" 2>/dev/null || echo "$src")" = "$MAIN_SCRIPT" ]; then
+    log_info "$MAIN_SCRIPT is already installed; use install.sh from a checkout to update it"
+    return 0
+  fi
+  [ -f "$src" ] || { log_err "no glinet-vlan-qos.sh beside this script; run install.sh instead"; return 1; }
+  command install -m 0755 "$src" "$MAIN_SCRIPT"
+  log_info "Installed $MAIN_SCRIPT from $src"
 }
 
 uninstall() {
   stop_qos || true
   rm -f /usr/local/sbin/glinet-vlan-qos.sh /usr/local/sbin/glinet-vlan-qos-setup.sh
   if [ -f /etc/rc.local ]; then
-    sed -i '/# VLAN QoS persistence/{N;N;N;d;}' /etc/rc.local
+    # Remove the stanza the wizard wrote: from its marker to the closing `fi`.
+    awk '/^# VLAN QoS persistence$/ {skip=1; next} skip && /^fi$/ {skip=0; next} !skip' \
+      /etc/rc.local > /etc/rc.local.qos-tmp && mv /etc/rc.local.qos-tmp /etc/rc.local
+    chmod 755 /etc/rc.local
   fi
   rm -f /etc/sysupgrade.conf.d/glinet-qos.conf /etc/gl-switch.d/vlan-qos.sh
   log_info "Uninstalled glinet-vlan-qos scripts"
@@ -414,8 +441,14 @@ case "${1:-}" in
   uninstall)
     uninstall
     ;;
+  version|--version|-v)
+    echo "glinet-vlan-qos $VERSION"
+    ;;
+  help|--help|-h)
+    usage
+    ;;
   *)
-    echo "Usage: $0 {start|stop|restart|status|detect|detect-vlans|install|uninstall}"
+    usage
     exit 1
     ;;
 esac
