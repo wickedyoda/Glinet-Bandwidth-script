@@ -1,3 +1,6 @@
+> Superseded by [SECURITY-REVIEW-2026-12-11.md](SECURITY-REVIEW-2026-12-11.md).
+> Kept for the record; findings 1-6 below were still open at that date.
+
 # Security Scan Report — Glinet-Bandwidth-script
 
 **Date:** 2026-09-04

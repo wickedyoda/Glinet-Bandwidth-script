@@ -1,54 +1,45 @@
 # QoS vs SQM
 
-## Which Mode Should You Choose?
+## Choose QoS when
 
-### Choose QoS if you have:
-- Multiple VLANs or SSIDs with different needs
-- WAN upload bandwidth to prioritize
-- Need hard caps per network segment
-- Tailscale mesh traffic that needs priority
+- You have several VLANs or SSIDs with different needs
+- One segment should keep its share while another saturates the uplink
+- You want hard ceilings per segment
+- Tailscale traffic should outrank guest traffic
 
-**Best for**: "LAN has priority over Guest during video calls"
+## Choose SQM when
 
-### Choose SQM if you have:
-- Single WAN connection with bufferbloat issues
-- Simple home network without VLAN priorities
-- Want automatic queue management
-- Need fairness across all devices
+- You have a single flat network with bufferbloat
+- You do not care about per-segment priority
+- You want one CAKE instance to handle fairness on its own
 
-**Best for**: "I want my uploads to not choke my download"
+## Differences
 
----
-
-## Technical Differences
-
-| Feature | QoS Mode | SQM Mode |
+| Feature | QoS mode | SQM mode |
 |---------|----------|----------|
-| Architecture | WAN-rooted HTB + per-VLAN classes | Single WAN CAKE qdisc |
-| Priority Classes | LAN > IoT > Guest | All traffic equal (flow-based) |
-| Upload Shaping | Hard cap + priority | CAKE handles automatically |
-| Download Shaping | Via bridge-level shaping | Not implemented |
-| Tailscale Priority | Yes (highest) | No |
-| nft Classification | Yes (fwmark → tc fw filter) | No |
-| Use Case | Multi-VLAN, business | Home, bufferbloat |
+| Architecture | HTB root on WAN, one class per bridge, CAKE leaf per class | one CAKE `diffserv3` qdisc on WAN |
+| Priority | class priority 1-3 per bridge | diffserv tin, no per-VLAN classes |
+| Classification | nft fwmark to `tc filter fw` | none, CAKE sorts by DSCP/flow |
+| Upload shaping | yes, `WAN_BW_UP` | yes, `WAN_BW_UP` |
+| Ingress shaping | no | no |
+| Client-facing shaping | HTB + CAKE on each bridge | no |
+| Best for | multi-VLAN estate | single network, bufferbloat |
 
----
+Both modes shape egress only.
 
-## Implementation
+## Layouts
 
-### QoS Mode
 ```
-WAN egress (eth0): HTB root
-├── Class 1:10 LAN/tailscale (prio 1) [+ bridge shaping]
-├── Class 1:20 IoT (prio 2)
-├── Class 1:30 Guest (prio 3)
-└── nft marks steer traffic to classes
+QoS:  WAN (eth0) htb 1:
+      |- 1:1  root class
+      |- 1:10 LAN        prio 1  + htb/cake on br-lan
+      |- 1:20 IoT        prio 2  + htb/cake on br-iot
+      |- 1:30 Guest      prio 3  + htb/cake on br-guest
+      |- 1:40 Tailscale  prio 1
+
+SQM:  WAN (eth0) cake bandwidth <WAN_BW_UP> ethernet diffserv3
 ```
 
-### SQM Mode
-```
-WAN egress (eth0): CAKE diffserv
-- Automatic flow isolation
-- CoD (Connection-Oriented Data) prioritization
-- Built-in fq_codel algorithm
-```
+CAKE brings its own fairness (per-flow hashing with `triple-isolate`) and a
+CoDel-derived AQM. It is not `fq_codel`, and there is no "connection-oriented
+data" classifier - the earlier wiki claimed both.
