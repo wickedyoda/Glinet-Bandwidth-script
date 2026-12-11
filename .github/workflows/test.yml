@@ -22,7 +22,7 @@ jobs:
           - openwrt/rootfs:x86-64
           - openwrt/rootfs:x86-64-23.05.5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Pull the busybox image
         run: |
