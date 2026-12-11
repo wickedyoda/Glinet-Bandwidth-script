@@ -128,3 +128,81 @@ nft list table inet gl-qos
 # Router logs
 logread | grep gl-qos
 ```
+
+---
+
+### The wizard asks blank questions
+
+Fixed in 1.1.0. busybox `read -p` accepts the flag and prints nothing, so an
+older copy asks invisible questions and looks hung. Update the scripts:
+
+```sh
+sh install.sh --ref v1.1.0
+```
+
+---
+
+### `tc: not found` / nothing is shaped
+
+```sh
+opkg update && opkg install tc-full kmod-sched-cake nftables
+```
+
+`tc-tiny` has no `fw` filter, so fwmark classification needs `tc-full`. The engine
+now checks for `tc` before applying and names the package instead of failing one
+command at a time.
+
+---
+
+### `install.sh` says "no downloader available"
+
+Stock OpenWrt has no curl. Install one:
+
+```sh
+opkg install uclient-fetch     # or: opkg install wget-ssl / curl
+```
+
+The installer tries `curl`, then `wget`, then `uclient-fetch`.
+
+---
+
+### Checksum verification failed
+
+The downloaded file does not match `checksums.txt` at that ref. Nothing was
+installed. Check the ref exists and that you are not behind a proxy that rewrites
+content:
+
+```sh
+sh install.sh --ref v1.1.0 --dry-run
+```
+
+---
+
+### Bandwidth looks 1000x too large
+
+Fixed in 1.1.0: the wizard wrote `kbps * 1000`. Check what is on disk:
+
+```sh
+grep BW_UP /etc/gl-qos-vlan.conf
+```
+
+Values are kbps. `200000` is 200 Mbps; `200000000` is the old bug.
+
+---
+
+### A `*_BW_DOWN` value has no effect
+
+Correct: ingress is not shaped. Those keys are read and ignored. Set the upload
+ceiling (`WAN_BW_UP`) and the per-bridge ceilings (`QOS_*_BW_UP`).
+
+---
+
+### Every VLAN gets the wrong priority after adding a bridge
+
+Fixed in 1.1.0: marks followed the glob order and counted IFB devices, so adding
+`br-lan-ifb` shifted everything. The order is now canonical and IFB is skipped.
+Verify with:
+
+```sh
+glinet-vlan-qos.sh status
+```

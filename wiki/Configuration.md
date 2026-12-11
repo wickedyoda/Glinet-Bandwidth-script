@@ -1,85 +1,70 @@
 # Configuration
 
-Edit `/etc/gl-qos-vlan.conf` on the router or use the setup wizard.
+`/etc/gl-qos-vlan.conf`, written by the wizard or by hand.
 
----
-
-## Main Settings
-
-```bash
-# WAN bandwidth limits (kilobits per second)
-WAN_BW_UP=100000          # 100 Mbps upload
-WAN_BW_DOWN=500000        # 500 Mbps download
-
-# Traffic shaping mode
-QOS_MODE=qos              # or 'sqm'
-
-# Router model (auto-detected if not set)
-QOS_MODEL=flint3          # flint2, flint3, flint4, slate7, slate7pro, beryl7, flint3e
-```
-
----
-
-## Per-VLAN Limits
-
-```bash
-# LAN bandwidth (br-lan + tailscale0 combined)
-QOS_LAN_BW_UP=200000      # 200 Mbps
-QOS_LAN_BW_DOWN=500000    # 500 Mbps
-
-# IoT devices (br-iot)
-QOS_IOT_BW_UP=100000      # 100 Mbps
-QOS_IOT_BW_DOWN=200000    # 200 Mbps
-
-# Guest network (br-guest)
-QOS_GUEST_BW_UP=100000    # 100 Mbps
-QOS_GUEST_BW_DOWN=200000  # 200 Mbps
-
-# Tailscale mesh
-QOS_TAILSCALE_BW_UP=200000    # 200 Mbps
-QOS_TAILSCALE_BW_DOWN=500000  # 500 Mbps
-```
-
----
-
-## Advanced Settings
-
-```bash
-# Enable CAKE leaf qdisc on all classes
-CAKE_ENABLE=1
-
-# Persistence mode
-PERSISTENT=1              # 0=disabled, 1=enabled
-
-# Debug logging
-DEBUG=0
-```
-
----
-
-## Applying Changes
+## Main settings
 
 ```sh
-# Reload config
-source /etc/gl-qos-vlan.conf
-
-# Reapply QoS
-/usr/local/sbin/glinet-vlan-qos.sh restart
-
-# Or just stop/start
-/usr/local/sbin/glinet-vlan-qos.sh stop
-/usr/local/sbin/glinet-vlan-qos.sh start
+QOS_MODE=qos          # qos = HTB per bridge, sqm = CAKE on WAN only
+QOS_MODEL=flint3      # flint2, flint3, flint3e, flint4, slate7, slate7pro, beryl7
+PERSISTENT=1          # 0 = no hooks, 1 = rc.local + gl-switch.d + sysupgrade
+WAN_BW_UP=94000       # upload ceiling in kbps
+CAKE_ENABLE=1
 ```
 
----
+## Per-bridge ceilings
 
-## Quick Reference
+```sh
+QOS_LAN_BW_UP=200000
+QOS_IOT_BW_UP=100000
+QOS_GUEST_BW_UP=100000
+QOS_TAILSCALE_BW_UP=200000
+```
+
+These cap each bridge's egress towards its clients. The matching `*_BW_DOWN` keys
+are **not used**: ingress is not shaped, and a value there is read and ignored.
+
+## Priorities
+
+```sh
+QOS_PRIO_LAN=1
+QOS_PRIO_IOT=2
+QOS_PRIO_GUEST=3
+QOS_PRIO_TAILSCALE=1
+```
+
+1 is highest. A bridge with no priority setting falls back to the table in the
+README (LAN and Tailscale 1, IoT 2, everything else 3).
+
+## Classes and marks
+
+| Bridge | fwmark | class |
+|--------|--------|-------|
+| `br-lan` | `0x10` | `1:10` |
+| `br-iot` | `0x20` | `1:20` |
+| `br-guest` | `0x30` | `1:30` |
+| `tailscale0` | `0x40` | `1:40` |
+| other `br-*` | `0x50+` | `1:50+` |
+
+## Apply
+
+```sh
+/usr/local/sbin/glinet-vlan-qos.sh restart
+/usr/local/sbin/glinet-vlan-qos.sh status
+```
+
+`source`-ing the config by hand does nothing to the running system; the engine
+reloads it on `restart`.
+
+## Commands
 
 | Command | Effect |
 |---------|--------|
-| `qos.sh status` | Show current settings |
-| `qos.sh detect` | Show detected model |
-| `qos.sh start` | Apply QoS |
-| `qos.sh stop` | Remove all QoS |
-| `qos.sh restart` | Stop then start |
-| `qos.sh uninstall` | Remove all traces |
+| `glinet-vlan-qos.sh status` | model, WAN, per-bridge mark/class/priority, qdiscs |
+| `glinet-vlan-qos.sh detect` | model plus the bridges that would be shaped |
+| `glinet-vlan-qos.sh detect-vlans` | bridge list only |
+| `glinet-vlan-qos.sh start` | apply |
+| `glinet-vlan-qos.sh stop` | remove all runtime state |
+| `glinet-vlan-qos.sh restart` | stop then apply |
+| `glinet-vlan-qos.sh version` | version |
+| `glinet-vlan-qos.sh uninstall` | stop and remove scripts and hooks |

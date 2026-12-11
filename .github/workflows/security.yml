@@ -1,58 +1,83 @@
-name: Security Checks
-'on':
+name: security
+
+# This workflow is the required status check on master, so it must actually fail
+# when the scripts are wrong. The previous version ran shellcheck and then forced
+# `exit 0`, which made a red build impossible.
+
+on:
   push:
-    branches: ["master"]
+    branches: [master]
   pull_request:
-    branches: ["master"]
+    branches: [master]
+
+permissions:
+  contents: read
+
 jobs:
   security:
+    name: security
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Syntax check
-        run: sh -n glinet-vlan-qos.sh && sh -n glinet-vlan-qos-setup.sh && sh -n install.sh
-      - name: ShellCheck
+      - uses: actions/checkout@v5
+
+      - name: Syntax (POSIX sh)
         run: |
-          set +e
-          shellcheck glinet-vlan-qos.sh glinet-vlan-qos-setup.sh install.sh             --exclude=SC3040,SC3043,SC2034,SC3045,SC2086,SC2015,SC1090
-          SHELLCHECK_EXIT=$?
-          if [ $SHELLCHECK_EXIT -ne 0 ]; then
-            echo "ShellCheck had issues (exit code $SHELLCHECK_EXIT)"
-            echo "Running with full output to debug..."
-            shellcheck glinet-vlan-qos.sh glinet-vlan-qos-setup.sh install.sh || true
-          fi
-          exit 0
-      - name: Checksum verification
-        run: sha256sum -c checksums.txt
-      - name: Secrets scan
-        run: |
-          if grep -rniE '(api_key|apikey|secret|password|passwd|token|bearer|credential|private_key)' *.sh 2>/dev/null; then
-            echo "Secrets found!"
-            exit 1
-          fi
-          echo "No secrets found"
-      - name: Supply chain check
-        run: |
-          if grep -rn 'https\?://' *.sh 2>/dev/null | grep -v 'raw.githubusercontent.com/wickedyoda/Glinet-Bandwidth-script'; then
-            echo "Unauthorized external URL found!"
-            exit 1
-          fi
-          echo "All URLs point to authorized sources"
-      - name: Command injection check
-        run: |
-          if grep -rniE '(eval|system\(|popen\(|exec\()' *.sh 2>/dev/null | grep -v '^install.sh'; then
-            echo "Found patterns that need human review:"
-            grep -rniE '(eval|system\(|popen\(|exec\()' *.sh
-          else
-            echo "No dangerous patterns"
-          fi
-      - name: File permissions check
-        run: |
-          for f in *.sh; do
-            perms=$(stat -c '%a' "$f")
-            if [ "$perms" != "755" ]; then
-              echo "Wrong permissions on $f: $perms"
-              exit 1
-            fi
+          for f in *.sh tests/*.sh; do
+            echo "sh -n $f"
+            sh -n "$f"
           done
-          echo "File permissions correct (755)"
+
+      - name: ShellCheck (warning and above, blocking)
+        run: |
+          shellcheck --version
+          # .shellcheckrc disables SC3043 only: busybox ash, the target shell,
+          # supports `local` even though POSIX does not require it.
+          shellcheck -s sh --severity=warning ./*.sh ./tests/smoke.sh
+
+      - name: Run under busybox ash (openwrt/rootfs)
+        run: |
+          # Docker Hub returns 5xx on its token endpoint often enough that a
+          # single pull attempt makes this required check flaky.
+          for attempt in 1 2 3 4; do
+            docker pull -q openwrt/rootfs:x86-64 && break
+            echo "pull attempt $attempt failed; retrying"; sleep 15
+          done
+          docker image inspect openwrt/rootfs:x86-64 >/dev/null
+          docker run --rm -v "$PWD":/s:ro openwrt/rootfs:x86-64 sh -c '
+            set -e
+            sh /s/glinet-vlan-qos.sh version
+            sh /s/glinet-vlan-qos.sh --help >/dev/null
+            sh /s/glinet-vlan-qos.sh status >/dev/null
+          '
+
+      - name: Checksums match the scripts
+        run: sha256sum -c checksums.txt
+
+      - name: Checksums cover exactly the installable files
+        run: |
+          listed=$(awk '{print $2}' checksums.txt | sort | tr '\n' ' ')
+          [ "$listed" = "glinet-vlan-qos-setup.sh glinet-vlan-qos.sh " ] || {
+            echo "checksums.txt lists: $listed"; exit 1; }
+
+      - name: No secrets in the tree
+        run: |
+          if grep -nEI '(password|passwd|secret|token|api[_-]?key)[[:space:]]*=[[:space:]]*[^[:space:]]+' \
+               --include='*.sh' --include='*.md' --include='*.yml' -r . ; then
+            echo "possible secret committed"; exit 1
+          fi
+
+      - name: Only the project's own raw URLs are fetched
+        run: |
+          # Any other download host is a supply-chain change and needs review.
+          # The installer builds its URL from OWNER/REPO variables, so allow the
+          # templated form as well as the literal path.
+          if grep -RnE 'https://[^" ]+' --include='*.sh' . \
+             | grep -vE 'raw\.githubusercontent\.com/(wickedyoda/Glinet-Bandwidth-script|\$\{OWNER\}/\$\{REPO\})|www\.gnu\.org/licenses|shellcheck\.net' ; then
+            echo "unexpected download URL"; exit 1
+          fi
+
+      - name: Scripts are executable
+        run: |
+          for f in *.sh tests/*.sh; do
+            [ -x "$f" ] || { echo "$f is not executable"; exit 1; }
+          done
