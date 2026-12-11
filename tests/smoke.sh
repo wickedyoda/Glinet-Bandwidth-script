@@ -89,7 +89,15 @@ versions=$(grep -h '^VERSION="' "$ROOT"/*.sh | sort -u | tr -d '" ' | tr '\n' ' 
 if ! command -v docker >/dev/null 2>&1; then
   note "docker not available - skipped the openwrt/rootfs runs"
 else
-  if ! docker image inspect "$IMAGE" >/dev/null 2>&1 && ! docker pull -q "$IMAGE" >/dev/null 2>&1; then
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    for attempt in 1 2 3; do
+      docker pull -q "$IMAGE" >/dev/null 2>&1 && break
+      note "pull attempt $attempt for $IMAGE failed; retrying"
+      sleep 10
+    done
+  fi
+
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     note "could not obtain $IMAGE - skipped the openwrt/rootfs runs"
   else
     out=$(docker run --rm -v "$ROOT":/s:ro "$IMAGE" sh -c 'sh /s/glinet-vlan-qos.sh version' 2>&1)

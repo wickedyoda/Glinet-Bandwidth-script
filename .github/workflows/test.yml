@@ -22,10 +22,15 @@ jobs:
           - openwrt/rootfs:x86-64
           - openwrt/rootfs:x86-64-23.05.5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Pull the busybox image
-        run: docker pull '${{ matrix.image }}'
+        run: |
+          for attempt in 1 2 3 4; do
+            docker pull -q '${{ matrix.image }}' && break
+            echo "pull attempt $attempt failed; retrying"; sleep 15
+          done
+          docker image inspect '${{ matrix.image }}' >/dev/null
 
       - name: Smoke tests in busybox ash
         env:

@@ -18,7 +18,7 @@ jobs:
     name: security
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Syntax (POSIX sh)
         run: |
@@ -36,6 +36,13 @@ jobs:
 
       - name: Run under busybox ash (openwrt/rootfs)
         run: |
+          # Docker Hub returns 5xx on its token endpoint often enough that a
+          # single pull attempt makes this required check flaky.
+          for attempt in 1 2 3 4; do
+            docker pull -q openwrt/rootfs:x86-64 && break
+            echo "pull attempt $attempt failed; retrying"; sleep 15
+          done
+          docker image inspect openwrt/rootfs:x86-64 >/dev/null
           docker run --rm -v "$PWD":/s:ro openwrt/rootfs:x86-64 sh -c '
             set -e
             sh /s/glinet-vlan-qos.sh version
