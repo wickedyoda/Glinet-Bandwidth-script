@@ -36,13 +36,22 @@ jobs:
 
       - name: Run under busybox ash (openwrt/rootfs)
         run: |
-          # Docker Hub returns 5xx on its token endpoint often enough that a
-          # single pull attempt makes this required check flaky.
+          # Docker Hub rate-limits the runner (429 on auth.docker.io) often
+          # enough that this required check goes red for no reason. Mirror
+          # first, Docker Hub second.
+          set -eu
+          IMAGE=openwrt/rootfs:x86-64
           for attempt in 1 2 3 4; do
-            docker pull -q openwrt/rootfs:x86-64 && break
-            echo "pull attempt $attempt failed; retrying"; sleep 15
+            for ref in "mirror.gcr.io/$IMAGE" "$IMAGE"; do
+              if docker pull -q "$ref"; then
+                docker tag "$ref" "$IMAGE"
+                break 2
+              fi
+            done
+            echo "attempt $attempt: both registries refused, retrying"
+            sleep $((attempt * 10))
           done
-          docker image inspect openwrt/rootfs:x86-64 >/dev/null
+          docker image inspect "$IMAGE" >/dev/null
           docker run --rm -v "$PWD":/s:ro openwrt/rootfs:x86-64 sh -c '
             set -e
             sh /s/glinet-vlan-qos.sh version
