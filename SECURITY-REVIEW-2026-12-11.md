@@ -29,7 +29,7 @@ Supersedes `security-report-2026-09-04.md`. Scope: `install.sh`,
 - The scripts run as root on the router (required for `tc`/`nft`) and change only:
   `/usr/local/sbin/glinet-vlan-qos*.sh`, `/etc/gl-qos-vlan.conf`,
   `/etc/rc.local` (only when persistence is enabled), `/etc/gl-switch.d/vlan-qos.sh`,
-  `/etc/sysupgrade.conf.d/glinet-qos.conf`, and the runtime qdisc/nft state.
+  `/lib/upgrade/keep.d/glinet-qos`, and the runtime qdisc/nft state.
 - `stop` and `uninstall` are the reverse of `start` and `install`; both are
   idempotent.
 

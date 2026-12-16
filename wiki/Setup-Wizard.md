@@ -17,7 +17,7 @@ Pick the model or let it read `/etc/board.json`. An unknown model is reported an
 shaping still runs; the model only names the hardware.
 
 ### Step 2: Persistence
-- Enable: `rc.local` stanza, `gl-switch.d` hook, `sysupgrade.conf.d` entry
+- Enable: `rc.local` stanza, `gl-switch.d` hook, `/lib/upgrade/keep.d/glinet-qos`
 - Disable: apply manually with `glinet-vlan-qos.sh start`
 
 ### Step 3: Bridge priority
@@ -60,5 +60,5 @@ EOF
 - fw filters and the `inet gl-qos` nft table
 - `/etc/gl-switch.d/vlan-qos.sh`
 - the `rc.local` stanza, matched from its marker to the closing `fi`
-- `/etc/sysupgrade.conf.d/glinet-qos.conf`
+- `/lib/upgrade/keep.d/glinet-qos` (and the old `/etc/sysupgrade.conf.d/glinet-qos.conf` if present)
 - both scripts in `/usr/local/sbin`

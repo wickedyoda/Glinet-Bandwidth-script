@@ -1,0 +1,84 @@
+{
+	"model": {
+		"id": "glinet,gl-be14000",
+		"name": "GL.iNet GL-BE14000"
+	},
+	"system": {
+		"hostname": "GL-BE14000"
+	},
+	"switch": {
+		"switch0": {
+			"enable": true,
+			"reset": 0,
+			"ports": [
+				{
+					"num": 0,
+					"role": "lan"
+				},
+				{
+					"num": 1,
+					"role": "lan"
+				},
+				{
+					"num": 2,
+					"role": "lan"
+				},
+				{
+					"num": 3,
+					"role": "lan"
+				},
+				{
+					"num": 4,
+					"role": "secondwan"
+				},
+				{
+					"num": 5,
+					"device": "eth1",
+					"need_tag": true,
+					"want_untag": false
+				}
+			],
+			"roles": [
+				{
+					"role": "lan",
+					"ports": "0 1 2 3 5t",
+					"device": "eth1.1"
+				},
+				{
+					"role": "secondwan",
+					"ports": "4 5t",
+					"device": "eth1.2"
+				}
+			]
+		}
+	},
+	"network": {
+		"lan": {
+			"device": "eth1.1",
+			"protocol": "static",
+			"ports": [
+				"eth1.1",
+				"lan5",
+				"lan6",
+				"lan7",
+				"lan8"
+			],
+			"macaddr": "94:83:c4:e4:25:d2",
+			"ipaddr": "192.168.8.1"
+		},
+		"secondwan": {
+			"device": "eth1.2",
+			"protocol": "dhcp",
+			"macaddr": "94:83:c4:e4:25:d1"
+		},
+		"wan": {
+			"device": "eth2",
+			"protocol": "dhcp",
+			"macaddr": "94:83:c4:e4:25:d0"
+		},
+		"sfp": {
+			"macaddr": "94:83:c4:e4:25:d3",
+			"protocol": "none"
+		}
+	}
+}

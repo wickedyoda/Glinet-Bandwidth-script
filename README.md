@@ -5,6 +5,7 @@ leaves, and one class per bridge so LAN, IoT, guest and Tailscale traffic each g
 their own share and priority.
 
 Two scripts, no daemon, no dependencies beyond `tc`, `nft` and busybox `sh`.
+Works on GL.iNet 4.x (OpenWrt 23.05 and 25.12): see "Firmware 4.11 and vendor QoS" below.
 
 ```
 glinet-vlan-qos.sh         the engine: start | stop | restart | status | detect | detect-vlans | uninstall
@@ -42,14 +43,48 @@ they are identical on every boot and match this table:
 `*-ifb` devices are skipped: they are egress shapers for mirroring, not client
 networks, and counting them used to shift every mark.
 
+## Firmware 4.11 and vendor QoS
+
+GL.iNet 4.11 (OpenWrt 25.12) ships its own tc-based shaping, and it owns the
+same root qdiscs this script needs:
+
+- **SQM** (`sqm-scripts`, enabled by default on Flint 4) puts `cake` on the WAN
+  with a kernel-assigned handle such as `8002:`.
+- **QoS / `gl_eqos`** and **DPI QoS / `gl_dpi_qos`** put `handle 1: htb` on the
+  WAN and on every bridge, and create the `*-ifb` devices.
+
+`start` therefore refuses when it finds any of them enabled or any root qdisc it
+did not create, and exits non-zero instead of half-applying:
+
+```
+ERR: another shaper already owns the root qdiscs: enabled: sqm; eth2 root qdisc 8002:; br-lan root qdisc 1:; ...
+```
+
+Disable SQM and QoS in the router UI, then start again. To take over
+deliberately (the script will delete those qdiscs), add
+`QOS_OVERRIDE_VENDOR=1` to `/etc/gl-qos-vlan.conf`. `stop` and `uninstall` only
+remove qdiscs carrying this script's own handles, so a vendor qdisc is never
+deleted by accident.
+
+Other 4.11 differences this version handles:
+
+- **WAN is not always `eth0`** (Flint 4 uploads on `eth2`): the interface comes
+  from the default route, and `status` now prints the detected device.
+- **`tr` has no character classes** in 4.11's busybox (`tr '[:lower:]'
+  '[:upper:]'` turns `lan` into `uan`): case conversion uses `awk toupper`.
+- **`/etc/sysupgrade.conf.d` is not read** by OpenWrt's sysupgrade: the keep
+  file is written to `/lib/upgrade/keep.d/glinet-qos` instead, so the config
+  survives a firmware upgrade.
+- **`apk` replaces `opkg`**: the missing-`tc` message names the right command.
+
 ## Requirements
 
 | Requirement | Why | Install |
 |-------------|-----|---------|
-| OpenWrt 21.02+ or GL.iNet firmware 4.x | `tc`, `nft`, busybox `sh` | - |
-| `tc-full` | `tc filter ... fw` and HTB classes | `opkg update && opkg install tc-full` |
-| `kmod-sched-cake` | the CAKE leaf qdisc | `opkg install kmod-sched-cake` |
-| `nftables` | fwmark classification | `opkg install nftables` |
+| OpenWrt 21.02+ or GL.iNet firmware 4.x (up to 4.11 / OpenWrt 25.12) | `tc`, `nft`, busybox `sh` | - |
+| `tc-full` | `tc filter ... fw` and HTB classes | `opkg install tc-full` (4.11: `apk add tc-full`) |
+| `kmod-sched-cake` | the CAKE leaf qdisc | `opkg install kmod-sched-cake` (`apk add kmod-sched-cake`) |
+| `nftables` | fwmark classification | `opkg install nftables` (`apk add nftables`) |
 | `sha256sum` | installer verifies every download | busybox provides it |
 | `curl`, `wget` or `uclient-fetch` | the installer picks whichever exists | any of them |
 
@@ -63,10 +98,10 @@ rather than failing one `tc` call at a time.
 wget -qO- https://raw.githubusercontent.com/wickedyoda/Glinet-Bandwidth-script/master/install.sh | sh
 
 # a tagged release (recommended)
-wget -qO- https://raw.githubusercontent.com/wickedyoda/Glinet-Bandwidth-script/v1.1.0/install.sh | sh -s -- --ref v1.1.0
+wget -qO- https://raw.githubusercontent.com/wickedyoda/Glinet-Bandwidth-script/v1.2.0/install.sh | sh -s -- --ref v1.2.0
 
 # check first, install nothing
-sh install.sh --ref v1.1.0 --dry-run
+sh install.sh --ref v1.2.0 --dry-run
 ```
 
 The installer resolves one ref, downloads `glinet-vlan-qos.sh`,
@@ -80,7 +115,7 @@ Manual equivalent:
 ```sh
 cd /tmp
 for f in glinet-vlan-qos.sh glinet-vlan-qos-setup.sh checksums.txt; do
-  wget -q "https://raw.githubusercontent.com/wickedyoda/Glinet-Bandwidth-script/v1.1.0/$f"
+  wget -q "https://raw.githubusercontent.com/wickedyoda/Glinet-Bandwidth-script/v1.2.0/$f"
 done
 sha256sum -c checksums.txt
 install -m 0755 glinet-vlan-qos.sh glinet-vlan-qos-setup.sh /usr/local/sbin/
@@ -120,6 +155,7 @@ QOS_PRIO_LAN=1
 QOS_PRIO_IOT=2
 QOS_PRIO_GUEST=3
 CAKE_ENABLE=1
+# QOS_OVERRIDE_VENDOR=1   # replaces the vendor SQM/QoS qdiscs; see below
 ```
 
 A value that is not a whole number is reported and treated as zero instead of
@@ -136,8 +172,9 @@ glinet-vlan-qos.sh status
 bandwidth and priority, then the qdiscs. To check by hand:
 
 ```sh
-tc -s qdisc show dev eth0        # htb root, cake leaves
-tc -s class show dev eth0        # 1:10 LAN, 1:20 IoT, ...
+WAN=$(ip -4 route show default | awk '{print $5; exit}')
+tc -s qdisc show dev "$WAN"      # htb root, cake leaves
+tc -s class show dev "$WAN"      # 1:10 LAN, 1:20 IoT, ...
 nft list table inet gl-qos       # the fwmark rules
 ```
 
@@ -149,8 +186,9 @@ glinet-vlan-qos-setup.sh uninstall   # stop, then remove scripts and persistence
 ```
 
 `stop` is idempotent and leaves the router exactly as it was before `start`.
-`uninstall` removes the `rc.local` stanza, the `gl-switch.d` hook and the
-`sysupgrade.conf.d` entry as well as the scripts.
+It removes only qdiscs with this script's own handles, so a vendor or manually
+added qdisc is left in place. `uninstall` removes the `rc.local` stanza, the
+`gl-switch.d` hook and the sysupgrade keep entry as well as the scripts.
 
 ## Supported models
 
@@ -163,7 +201,7 @@ and shaping still runs - the model only names the hardware.
 | Flint 2 | GL-MT6000 | tested |
 | Flint 3 | GL-BE9300 | tested |
 | Flint 3e | GL-BE6500 | same SoC family |
-| Flint 4 | GL-BE14000 | board strings vary |
+| Flint 4 | GL-BE14000 | `glinet,gl-be14000`; WAN on `eth2`; 4.11 ships vendor SQM |
 | Slate 7 | GL-BE3600 | tested |
 | Slate 7 Pro | GL-BE10000 | tested |
 | Beryl 7 | GL-MT3600BE | inspected |
@@ -176,12 +214,14 @@ Everything that can be checked without a router:
 sh tests/smoke.sh
 ```
 
-24 checks: POSIX syntax, ShellCheck at warning level, checksum manifest, retired
+31 checks: POSIX syntax, ShellCheck at warning level, checksum manifest, retired
 keys, then the scripts themselves inside `openwrt/rootfs` - version, `--help`,
 `status`, the wizard non-interactively, a fake bridge tree to prove the config
 order and that IFB devices are skipped, model detection against fake
-`board.json` files, and the installer against a local mirror including the
-tampered-checksum path.
+`board.json` files plus the real 4.11 Flint 4 board, a `tr` shim that reproduces
+4.11's missing character classes, a vendor-SQM fixture proving `start` refuses
+and exits non-zero, `status` WAN detection, the sysupgrade keep file, and the
+installer against a local mirror including the tampered-checksum path.
 
 CI runs the same script on two busybox images (24.10 and 23.05) and makes
 ShellCheck blocking. The previous workflows ran `sh -n` and a ShellCheck step

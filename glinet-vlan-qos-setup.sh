@@ -4,7 +4,7 @@
 
 set -eu
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 MAIN_SCRIPT="/usr/local/sbin/glinet-vlan-qos.sh"
 CONF_FILE="/etc/gl-qos-vlan.conf"
@@ -36,6 +36,10 @@ ask_number() {
   done
 }
 
+# 4.11's busybox tr has no [:lower:]/[:upper:] classes ("lan" -> "uan");
+# upper-case with awk instead. See the note in glinet-vlan-qos.sh.
+to_upper() { awk '{print toupper($0)}'; }
+
 log_info() { echo "INFO: $*"; }
 log_warn() { echo "WARN: $*"; }
 log_err() { echo "ERR: $*" >&2; }
@@ -43,10 +47,19 @@ log_err() { echo "ERR: $*" >&2; }
 # ---------- Model detection ----------
 detect_model() {
   local board
-  board=$(cat /etc/board.json 2>/dev/null || echo '{}')
+  board=$(cat "${BOARD_FILE:-/etc/board.json}" 2>/dev/null || echo '{}')
+  # Same table as the engine. The old version folded Flint 4, Slate 7 Pro and
+  # Beryl 7 into flint2 and Slate 7 into flint3, so auto-detect wrote the wrong
+  # QOS_MODEL on a Flint 4.
   case "$board" in
-    *'"glinet,gl-be14000"'*|*'"glinet,gl-mt6000"'*|*'"glinet,gl-be10000"'*|*'"glinet,gl-mt3600be"'*) echo "flint2" ;;
-    *'"qcom,ipq5332-ap-mi01.6"'*|*'"glinet,gl-be3600"'*|*'"qcom,ipq5332-ap-mi04.1-v1"'*) echo "flint3" ;;
+    *'"glinet,gl-be9300"'*) echo "flint3" ;;
+    *'"glinet,gl-mt6000"'*) echo "flint2" ;;
+    *'"glinet,gl-be14000"'*) echo "flint4" ;;
+    *'"glinet,gl-be3600"'*) echo "slate7" ;;
+    *'"glinet,gl-be10000"'*) echo "slate7pro" ;;
+    *'"glinet,gl-mt3600be"'*) echo "beryl7" ;;
+    *'"glinet,gl-be6500"'*) echo "flint3e" ;;
+    *'"qcom,ipq5332-ap-mi01.6"'*|*'"qcom,ipq5332-ap-mi04.1-v1"'*) echo "flint3" ;;
     *) echo "unknown" ;;
   esac
 }
@@ -165,8 +178,8 @@ select_priority() {
       br-iot|iot) config_name="IOT" ;;
       br-guest|guest) config_name="GUEST" ;;
       tailscale0|tailscale) config_name="TAILSCALE" ;;
-      br-*) config_name=$(echo "$b" | sed 's/br-//' | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
-      *) config_name=$(echo "$b" | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
+      br-*) config_name=$(printf '%s\n' "${b#br-}" | to_upper | tr '-' '_') ;;
+      *) config_name=$(printf '%s\n' "$b" | to_upper | tr '-' '_') ;;
     esac
 
     case "$pri" in
@@ -263,8 +276,8 @@ emit_config() {
         br-iot|iot) config_name="IOT" ;;
         br-guest|guest) config_name="GUEST" ;;
         tailscale0|tailscale) config_name="TAILSCALE" ;;
-        br-*) config_name=$(echo "$br" | sed 's/br-//' | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
-        *) config_name=$(echo "$br" | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
+        br-*) config_name=$(printf '%s\n' "${br#br-}" | to_upper | tr '-' '_') ;;
+        *) config_name=$(printf '%s\n' "$br" | to_upper | tr '-' '_') ;;
       esac
 
       # Use stored bandwidth if available, otherwise default
@@ -321,10 +334,17 @@ setup_persistence() {
     }
   fi
 
-  # sysupgrade protection
-  mkdir -p /etc/sysupgrade.conf.d
-  printf '/usr/local/sbin/glinet-vlan-qos.sh\n/etc/gl-qos-vlan.conf\n' > /etc/sysupgrade.conf.d/glinet-qos.conf
-  log_info "Added to sysupgrade protection"
+  # sysupgrade protection. OpenWrt's sysupgrade reads /etc/sysupgrade.conf and
+  # /lib/upgrade/keep.d/*; /etc/sysupgrade.conf.d is not read at all, so the
+  # old path meant the config was lost on the first firmware upgrade.
+  if [ -d /lib/upgrade/keep.d ]; then
+    keep=/lib/upgrade/keep.d/glinet-qos
+  else
+    mkdir -p /etc/sysupgrade.conf.d
+    keep=/etc/sysupgrade.conf.d/glinet-qos.conf
+  fi
+  printf '/usr/local/sbin/glinet-vlan-qos.sh\n/etc/gl-qos-vlan.conf\n' > "$keep"
+  log_info "Added to sysupgrade protection ($keep)"
 
   # gl-switch.d hook
   mkdir -p /etc/gl-switch.d
@@ -358,7 +378,7 @@ EOF
 : "${QOS_MODE:=qos}"
 : "${QOS_MODEL:=}"
 : "${PERSISTENT:=0}"
-: "${WAN_BW_UP:=0}"
+: "${WAN_BW_UP:=}"
 : "${DRY_RUN:=0}"
 : "${NONINTERACTIVE:=0}"
 

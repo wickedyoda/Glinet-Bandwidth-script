@@ -163,6 +163,94 @@ else
     esac
     rm -rf "$FAKE"
 
+    # --- 4.11 regressions -------------------------------------------------
+    # GL.iNet 4.11's busybox tr has no [:lower:]/[:upper:] classes: "lan" comes
+    # out as "uan". A shim reproduces that so the suite fails if the scripts
+    # ever go back to tr for case conversion.
+    SHIM=$(mktemp -d)
+    cat > "$SHIM/tr" <<'SHIM_EOF'
+#!/bin/sh
+if [ "$1" = "[:lower:]" ] && [ "$2" = "[:upper:]" ]; then
+  sed 's/l/u/g; s/o/p/g; s/w/e/g; s/e/r/g; s/r/:/g'
+  exit 0
+fi
+exec /usr/bin/tr "$@"
+SHIM_EOF
+    chmod +x "$SHIM/tr"
+    FAKE4=$(mktemp -d)
+    for br in br-lan br-iot br-guest br-vlan40 br-vlan50 br-lan-ifb tailscale0 eth2; do mkdir -p "$FAKE4/$br"; done
+    broken=$(docker run --rm -e NET_DIR=/net -e BOARD_FILE=/b/board.json \
+      -e PATH=/shim:/usr/sbin:/usr/bin:/sbin:/bin \
+      -v "$ROOT":/s:ro -v "$FAKE4":/net:ro -v "$SHIM":/shim:ro \
+      -v "$ROOT/tests/fixtures/board-flint4-4.11.json":/b/board.json:ro \
+      "$IMAGE" sh /s/glinet-vlan-qos-setup.sh --dry-run -y 2>&1)
+    wrong=""
+    for want in "QOS_MODEL=flint4" "QOS_VLAN40_BW_UP=200000" "QOS_PRIO_VLAN50=3" "WAN_BW_UP=100000"; do
+      case "$broken" in *"$want"*) ;; *) wrong="$wrong $want" ;; esac
+    done
+    if [ -z "$wrong" ]; then ok "wizard survives a tr without character classes, on a real 4.11 board"; else
+      fail "4.11 broken-tr config missing:$wrong"
+    fi
+    case "$broken" in
+      *vuan*|*QOS_uan*) fail "the tr class bug leaked into the config" ;;
+    esac
+    grep -q "tr '\[:lower:\]'" "$ROOT"/*.sh 2>/dev/null && fail "a script still calls tr [[:lower:]]" \
+      || ok "no script depends on tr character classes"
+
+    m411=$(docker run --rm -e NET_DIR=/net -e BOARD_FILE=/b/board.json \
+      -v "$FAKE4":/net:ro -v "$ROOT":/s:ro \
+      -v "$ROOT/tests/fixtures/board-flint4-4.11.json":/b/board.json:ro \
+      "$IMAGE" sh -c 'sh /s/glinet-vlan-qos.sh detect' 2>&1 | sed -n 's/^Detected model: //p')
+    [ "$m411" = "flint4" ] && ok "engine detects flint4 from the real 4.11 board.json" \
+      || fail "engine model on 4.11 board.json: ${m411:-none}"
+
+    # status must detect the WAN interface: on 4.11 the default route is on eth2
+    SHIM2=$(mktemp -d)
+    cat > "$SHIM2/ip" <<'SHIM_EOF'
+#!/bin/sh
+echo "default via 169.238.136.1 dev eth2 proto static src 169.238.143.131 metric 10"
+SHIM_EOF
+    cat > "$SHIM2/tc" <<'SHIM_EOF'
+#!/bin/sh
+case "$1 $2" in
+  "qdisc show") echo "qdisc cake 8002: root refcnt 2 bandwidth 90Mbit besteffort triple-isolate" ;;
+  *) : ;;
+esac
+exit 0
+SHIM_EOF
+    cat > "$SHIM2/uci" <<'SHIM_EOF'
+#!/bin/sh
+[ "$3" = "sqm.@service[0].enabled" ] && { echo 1; exit 0; }
+exit 1
+SHIM_EOF
+    chmod +x "$SHIM2"/*
+    st=$(docker run --rm -e NET_DIR=/net -e CONF_FILE=/s/tests/fixtures/qos-flint4.conf \
+      -e PATH=/shim2:/usr/sbin:/usr/bin:/sbin:/bin \
+      -v "$ROOT":/s:ro -v "$FAKE4":/net:ro -v "$SHIM2":/shim2:ro \
+      "$IMAGE" sh /s/glinet-vlan-qos.sh status 2>&1)
+    case "$st" in
+      *"WAN: eth2"*) ok "status reports the detected WAN (eth2), not the eth0 default" ;;
+      *) fail "status WAN line: $(printf '%s' "$st" | tr '\n' '|')" ;;
+    esac
+    case "$st" in
+      *"Existing shaping: enabled: sqm"*) ok "status names the vendor SQM that owns the qdiscs" ;;
+      *) fail "status did not report vendor shaping" ;;
+    esac
+    if docker run --rm -e NET_DIR=/net -e CONF_FILE=/s/tests/fixtures/qos-flint4.conf \
+      -e PATH=/shim2:/usr/sbin:/usr/bin:/sbin:/bin \
+      -v "$ROOT":/s:ro -v "$FAKE4":/net:ro -v "$SHIM2":/shim2:ro \
+      "$IMAGE" sh /s/glinet-vlan-qos.sh start >/tmp/vendor-start.out 2>&1; then
+      fail "start did not refuse when vendor shaping owns the qdiscs"
+    else
+      if grep -q "another shaper already owns" /tmp/vendor-start.out; then
+        ok "start refuses, and exits non-zero, when vendor SQM owns the root qdiscs"
+      else
+        fail "start failed for the wrong reason: $(head -2 /tmp/vendor-start.out | tr '\n' '|')"
+      fi
+    fi
+    rm -f /tmp/vendor-start.out
+    rm -rf "$FAKE4" "$SHIM" "$SHIM2"
+
     # --- model detection against fake board.json files -------------------
     BOARDS=$(mktemp -d)
     printf '{"model":{"id":"glinet,gl-be9300"}}' > "$BOARDS/flint3.json"
@@ -189,6 +277,14 @@ else
     case "$prompts" in
       *"Select mode"*"Select model"*"Select [1-2]"*"WAN upload limit"* ) ok "wizard prompts are printed" ;;
       *) fail "wizard prompts missing on busybox" ;;
+    esac
+
+    # persistence must land where sysupgrade actually reads it
+    persist=$(docker run --rm -v "$ROOT":/s:ro -e QOS_MODEL=flint4 -e PERSISTENT=1 -e WAN_BW_UP=100000 \
+      "$IMAGE" sh -c 'sh /s/glinet-vlan-qos-setup.sh -y >/dev/null 2>&1; cat /lib/upgrade/keep.d/glinet-qos 2>/dev/null')
+    case "$persist" in
+      *"/etc/gl-qos-vlan.conf"*) ok "wizard writes the sysupgrade keep file to /lib/upgrade/keep.d" ;;
+      *) fail "wizard did not write /lib/upgrade/keep.d/glinet-qos" ;;
     esac
 
     # --- 6. installer against a local mirror -----------------------------
