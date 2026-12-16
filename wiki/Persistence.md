@@ -21,12 +21,15 @@ fi
 ### 2. Network Change Hook (`/etc/gl-switch.d/vlan-qos.sh`)
 GL.iNet firmware invokes scripts in `/etc/gl-switch.d/` when the physical network switch changes. This hook ensures QoS restarts after switch events.
 
-### 3. Firmware Upgrade Protection (`/etc/sysupgrade.conf.d/glinet-qos.conf`)
+### 3. Firmware Upgrade Protection (`/lib/upgrade/keep.d/glinet-qos`)
 ```
 /usr/local/sbin/glinet-vlan-qos.sh
 /etc/gl-qos-vlan.conf
 ```
-OpenWrt's sysupgrade preserves files listed in this directory and in `/etc/sysupgrade.conf`.
+OpenWrt's sysupgrade reads `/etc/sysupgrade.conf` and `/lib/upgrade/keep.d/*`.
+It does **not** read `/etc/sysupgrade.conf.d/`, which is where 1.1.0 wrote this
+file, so the config was lost on the first upgrade on firmware 4.11. On an image
+without `/lib/upgrade/keep.d` the wizard falls back to the old path.
 
 ---
 
@@ -59,8 +62,7 @@ grep -l glinet-vlan-qos.sh /etc/rc.local 2>/dev/null
 ls -la /etc/gl-switch.d/vlan-qos.sh
 
 # Upgrade protection
-cat /etc/sysupgrade.conf.d/glinet-qos.conf
-ls -la /lib/upgrade/retain.d/ 2>/dev/null
+cat /lib/upgrade/keep.d/glinet-qos
 ```
 
 ---
@@ -75,6 +77,7 @@ ls -la /lib/upgrade/retain.d/ 2>/dev/null
 /usr/local/sbin/glinet-vlan-qos.sh start
 
 # Check status
-tc qdisc show dev eth0
+WAN=$(ip -4 route show default | awk '{print $5; exit}')
+tc qdisc show dev "$WAN"
 nft list table inet gl-qos
 ```

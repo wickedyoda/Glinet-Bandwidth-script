@@ -8,10 +8,10 @@
 # SIGPIPE. `set -u` catches the unset-variable class of bug that actually bites.
 set -eu
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 MAIN_SCRIPT="/usr/local/sbin/glinet-vlan-qos.sh"
-CONF_FILE="/etc/gl-qos-vlan.conf"
+CONF_FILE="${CONF_FILE:-/etc/gl-qos-vlan.conf}"
 # Where interfaces come from. Overridable so the tests can present a fake set of
 # bridges without a router.
 NET_DIR="${NET_DIR:-/sys/class/net}"
@@ -49,10 +49,70 @@ log_err() { logger -t "$LOG_TAG" -p err "ERR: $*"; echo "ERR: $*" >&2; }
 has_tc() { command -v tc >/dev/null 2>&1; }
 has_nft() { command -v nft >/dev/null 2>&1; }
 
+# GL.iNet 4.11's busybox is built without the [:lower:]/[:upper:] classes: tr
+# takes the class name as literal characters and maps l->u, o->p, so "lan"
+# becomes "uan" and "vlan40" becomes "vuan40". Upper-case through awk, which
+# is correct on busybox and on every other shell.
+to_upper() { awk '{print toupper($0)}'; }
+
+install_hint() {
+  if command -v apk >/dev/null 2>&1; then
+    echo "apk add tc-full kmod-sched-cake"
+  else
+    echo "opkg update && opkg install tc-full kmod-sched-cake"
+  fi
+}
+
 require_tc() {
   has_tc && return 0
-  log_err "tc is not installed; install it first: opkg update && opkg install tc-full kmod-sched-cake"
+  log_err "tc is not installed; install it first: $(install_hint)"
   return 1
+}
+
+# ---------- Existing shaping ----------
+# GL.iNet 4.11 firmware ships sqm-scripts, gl_eqos and gl_dpi_qos. They claim
+# the root qdisc with handle 1: on the WAN and on the bridges - the same place
+# this script needs its HTB root. Two roots cannot coexist, and deleting the
+# root would delete the vendor's, so refuse instead of trampling it. Set
+# QOS_OVERRIDE_VENDOR=1 in the config to replace it deliberately.
+uci_enabled() {
+  local v
+  v=$(uci -q get "$1" 2>/dev/null) || return 1
+  [ "$v" = "1" ]
+}
+
+vendor_shaping() {
+  local found=""
+  if uci_enabled sqm.@service[0].enabled; then found="$found sqm"; fi
+  if uci_enabled qos.general.enable; then found="$found gl-qos"; fi
+  if uci_enabled gl_dpi_qos.qos.prio_enable; then found="$found gl-dpi-qos"; fi
+  [ -n "$found" ] || return 1
+  echo "enabled:$found"
+}
+
+root_qdisc_handle() {
+  tc qdisc show dev "$1" 2>/dev/null | awk 'NR==1 {print $3}'
+}
+
+# Describes anything already shaping that is not ours; empty when the devices
+# are free or carry only this script's own qdiscs.
+foreign_shaping() {
+  local dev h ours idx=0 found=""
+  found=$(vendor_shaping) || found=""
+  for dev in "$WAN_IF" $(list_bridges); do
+    h=$(root_qdisc_handle "$dev")
+    [ -n "$h" ] || continue
+    case "$dev" in
+      "$WAN_IF") ours="1:" ;;
+      br-*) idx=$((idx + 1)); ours="$((2 + idx)):" ;;
+      *) ours="" ;;
+    esac
+    [ "$h" = "$ours" ] && continue
+    case "$h" in 0:*) continue ;; esac
+    found="${found:+$found; }$dev root qdisc $h"
+  done
+  [ -n "$found" ] && printf '%s\n' "$found"
+  return 0
 }
 
 # ---------- Model detection ----------
@@ -145,6 +205,9 @@ add_fw_filter() {
   # tc fw filter works on both tc-tiny and tc-full (kernel-level)
   tc filter add dev "$dev" parent "$parent" protocol ip pref "$pref" handle "$mark" fw flowid "$flowid" 2>/dev/null || \
     log_err "Failed to add fw filter mark $mark on $dev"
+  # The nft rules mark v4 and v6 alike; without the ipv6 filter all IPv6 would
+  # fall through to the default class.
+  tc filter add dev "$dev" parent "$parent" protocol ipv6 pref "$pref" handle "$mark" fw flowid "$flowid" 2>/dev/null || true
 }
 
 # ---------- nft classification ----------
@@ -157,24 +220,17 @@ setup_nft() {
   nft 'add chain inet gl-qos mangle_prerouting { type filter hook prerouting priority mangle; policy accept; }' 2>/dev/null || true
   nft 'add chain inet gl-qos mangle_forward { type filter hook forward priority mangle; policy accept; }' 2>/dev/null || true
 
-  # Dynamically add rules for all discovered bridges
-  local idx=0
-  for br in "$NET_DIR"/br-*; do
-    [ -d "$br" ] || continue
-    br=$(basename "$br")
+  # Same order as the classes below (br-lan, br-iot, br-guest, tailscale0,
+  # then other bridges). The old version walked the raw /sys/class/net/br-*
+  # glob, whose alphabetical order gave br-guest mark 0x10 and br-iot 0x20 -
+  # the marks and the classes disagreed on every router with three bridges.
+  local idx=0 br mark
+  for br in $(list_bridges); do
     idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))
+    mark=$((idx * 16))
     nft "add rule inet gl-qos mangle_prerouting iifname \"$br\" meta mark set $mark" 2>/dev/null || true
     nft "add rule inet gl-qos mangle_forward iifname \"$br\" meta mark set $mark" 2>/dev/null || true
   done
-
-  # Add tailscale0 if present
-  if [ -d "$NET_DIR/tailscale0" ]; then
-    idx=$((idx + 1))
-    local mark=$((16 + (idx - 1) * 16))
-    nft "add rule inet gl-qos mangle_prerouting iifname \"tailscale0\" meta mark set $mark" 2>/dev/null || true
-    nft "add rule inet gl-qos mangle_forward iifname \"tailscale0\" meta mark set $mark" 2>/dev/null || true
-  fi
 
   # output: classify locally generated traffic to WAN
   nft 'add chain inet gl-qos mangle_output { type filter hook output priority mangle; policy accept; }' 2>/dev/null || true
@@ -182,12 +238,23 @@ setup_nft() {
 }
 
 # ---------- Stop / cleanup ----------
+# Called with "1" only when QOS_OVERRIDE_VENDOR=1: in that case any root qdisc
+# is removed. Otherwise only this script's own handles are touched, so a
+# vendor qdisc that appeared since we started is left alone.
 stop_qos() {
+  local force="${1:-0}" dev idx=0 handle
   detect_wan
-  tc qdisc del dev "$WAN_IF" root 2>/dev/null || true
-  # Dynamically clean up all discovered bridges
-  for br in $(list_bridges); do
-    tc qdisc del dev "$br" root 2>/dev/null || true
+  for dev in "$WAN_IF" $(list_bridges); do
+    case "$dev" in
+      "$WAN_IF") handle="1:" ;;
+      br-*) idx=$((idx + 1)); handle="$((2 + idx)):" ;;
+      *) continue ;;
+    esac
+    if [ "$force" = "1" ]; then
+      tc qdisc del dev "$dev" root 2>/dev/null || true
+    elif [ "$(root_qdisc_handle "$dev")" = "$handle" ]; then
+      tc qdisc del dev "$dev" root 2>/dev/null || true
+    fi
   done
   has_nft && nft delete table inet gl-qos 2>/dev/null || true
   log_info "Stopped QoS on $WAN_IF"
@@ -224,8 +291,8 @@ get_bw_config() {
     br-iot|iot) config_name="IOT" ;;
     br-guest|guest) config_name="GUEST" ;;
     tailscale0|tailscale) config_name="TAILSCALE" ;;
-    br-*) config_name=$(echo "$br" | sed 's/br-//' | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
-    *) config_name=$(echo "$br" | tr '[:lower:]' '[:upper:]' | tr '-' '_') ;;
+    br-*) config_name=$(printf '%s\n' "${br#br-}" | to_upper | tr '-' '_') ;;
+    *) config_name=$(printf '%s\n' "$br" | to_upper | tr '-' '_') ;;
   esac
 
   # Interface names come from the kernel, which allows characters that would be
@@ -258,9 +325,16 @@ apply_wan_rooted_qos() {
 
   case "$action" in
     start|restart)
-      stop_qos || true
-      log_info "Applying WAN-rooted QoS on $WAN_IF upload=${WAN_BW_UP}kbit mode=$QOS_MODE model=$MODEL"
       detect_wan
+      existing=$(foreign_shaping)
+      if [ -n "$existing" ] && [ "${QOS_OVERRIDE_VENDOR:-0}" != "1" ]; then
+        log_err "another shaper already owns the root qdiscs: $existing"
+        log_err "GL.iNet 4.11 firmware ships SQM and QoS that use handle 1: on the WAN and the bridges, the same handles this script needs."
+        log_err "Disable SQM and QoS in the router UI, then start again. Set QOS_OVERRIDE_VENDOR=1 in $CONF_FILE to replace it deliberately."
+        return 1
+      fi
+      stop_qos "${QOS_OVERRIDE_VENDOR:-0}" || true
+      log_info "Applying WAN-rooted QoS on $WAN_IF upload=${WAN_BW_UP}kbit mode=$QOS_MODE model=$MODEL"
       setup_nft
 
       # Root on WAN egress. The default points at the root class (1:1), which
@@ -278,6 +352,8 @@ apply_wan_rooted_qos() {
         bw_data=$(get_bw_config "$br")
         up_bw=$(echo "$bw_data" | awk '{print $1}')
         prio=$(echo "$bw_data" | awk '{print $2}')
+        # rate above the parent's ceil is meaningless; clamp to the WAN ceiling
+        if [ "$up_bw" -gt "$WAN_BW_UP" ]; then up_bw="$WAN_BW_UP"; fi
         classid=$(printf '1:%x' "$mark")
 
         add_htb_class "$WAN_IF" 1:1 "$classid" "$up_bw" "$WAN_BW_UP" 1500 "$prio"
@@ -293,6 +369,7 @@ apply_wan_rooted_qos() {
         idx=$((idx + 1))
         bw_data=$(get_bw_config "$br")
         up_bw=$(echo "$bw_data" | awk '{print $1}')
+        if [ "$up_bw" -gt "$WAN_BW_UP" ]; then up_bw="$WAN_BW_UP"; fi
         bridge_handle=$((2 + idx))
         add_qdisc_htb "$br" "${bridge_handle}:" 1
         add_htb_class "$br" "${bridge_handle}:1" "${bridge_handle}:10" "$up_bw" "$WAN_BW_UP" 1500 1
@@ -311,10 +388,16 @@ apply_sqm() {
   case "$action" in
     start|restart)
       require_tc || return 1
-      stop_qos || true
       [ "$WAN_BW_UP" -gt 0 ] || { log_err "WAN_BW_UP not set for SQM"; return 1; }
-      log_info "Applying SQM CAKE diffserv on $WAN_IF at $WAN_BW_UP kbit"
       detect_wan
+      existing=$(foreign_shaping)
+      if [ -n "$existing" ] && [ "${QOS_OVERRIDE_VENDOR:-0}" != "1" ]; then
+        log_err "another shaper already owns the root qdiscs: $existing"
+        log_err "Disable SQM and QoS in the router UI, then start again. Set QOS_OVERRIDE_VENDOR=1 in $CONF_FILE to replace it deliberately."
+        return 1
+      fi
+      stop_qos "${QOS_OVERRIDE_VENDOR:-0}" || true
+      log_info "Applying SQM CAKE diffserv on $WAN_IF at $WAN_BW_UP kbit"
       local bw="${WAN_BW_UP}kbit"
       tc qdisc add dev "$WAN_IF" root cake bandwidth "$bw" ethernet diffserv3 2>/dev/null || \
         tc qdisc change dev "$WAN_IF" root cake bandwidth "$bw" ethernet diffserv3 2>/dev/null || \
@@ -322,8 +405,14 @@ apply_sqm() {
       ;;
     stop)
       detect_wan
-      tc qdisc del dev "$WAN_IF" root 2>/dev/null || true
-      log_info "Stopped SQM on $WAN_IF"
+      # In SQM mode the root is a plain `cake` without our own handle, so the
+      # only safe test is whether the vendor is shaping: leave it if so.
+      if vendor_shaping >/dev/null 2>&1; then
+        log_err "vendor shaping is enabled; leaving its qdisc on $WAN_IF alone"
+      else
+        tc qdisc del dev "$WAN_IF" root 2>/dev/null || true
+        log_info "Stopped SQM on $WAN_IF"
+      fi
       ;;
   esac
 }
@@ -338,12 +427,19 @@ apply_qos() {
 
 # ---------- Status ----------
 status() {
+  detect_wan
   echo "=== QoS Status ==="
   echo "Mode: $QOS_MODE"
   echo "Model: $MODEL"
   echo "WAN: $WAN_IF"
   echo "WAN_BW_UP: $WAN_BW_UP kbit"
   echo "Ingress: not shaped (egress only)"
+  existing=$(foreign_shaping)
+  if [ -n "$existing" ]; then
+    echo "Existing shaping: $existing"
+  else
+    echo "Existing shaping: none"
+  fi
   echo "--- tc qdisc ---"
   tc qdisc show dev "$WAN_IF" 2>/dev/null || true
   echo "--- Discovered bridges ---"
@@ -406,7 +502,7 @@ uninstall() {
       /etc/rc.local > /etc/rc.local.qos-tmp && mv /etc/rc.local.qos-tmp /etc/rc.local
     chmod 755 /etc/rc.local
   fi
-  rm -f /etc/sysupgrade.conf.d/glinet-qos.conf /etc/gl-switch.d/vlan-qos.sh
+  rm -f /etc/sysupgrade.conf.d/glinet-qos.conf /lib/upgrade/keep.d/glinet-qos /etc/gl-switch.d/vlan-qos.sh
   log_info "Uninstalled glinet-vlan-qos scripts"
 }
 
@@ -416,7 +512,8 @@ case "${1:-}" in
     load_config
     detect_model
     [ "$MODEL" = "unknown" ] && log_err "Unknown model; run setup wizard or set QOS_MODEL"
-    apply_qos start
+    # propagate failure: a refused or partially applied start must not exit 0
+    apply_qos start || exit 1
     ;;
   stop)
     load_config

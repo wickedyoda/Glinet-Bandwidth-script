@@ -2,6 +2,24 @@
 
 ## Common Issues
 
+### `start` refuses on firmware 4.11: "another shaper already owns the root qdiscs"
+
+GL.iNet 4.11 (OpenWrt 25.12) ships SQM (enabled by default on Flint 4) and
+QoS/DIP-QoS, and they own the same root qdiscs this script needs (`1: htb` on
+the WAN and bridges, `cake` with a kernel-assigned handle on the WAN).
+
+**Check**:
+```sh
+uci -q get sqm.@service[0].enabled; uci -q get qos.general.enable
+tc qdisc show dev "$(ip -4 route show default | awk '{print $5; exit}')" | head -2
+```
+
+**Fix**: Disable SQM and QoS in the GL.iNet UI, then `glinet-vlan-qos.sh start`.
+To replace them deliberately, add `QOS_OVERRIDE_VENDOR=1` to
+`/etc/gl-qos-vlan.conf`. 1.1.0 did not refuse: it deleted the vendor qdiscs.
+
+---
+
 ### Model Detection Fails
 
 **Symptom**: "Unknown model" or warning message
@@ -72,7 +90,7 @@ ls -la /etc/rc.local | grep qos
 ls -la /etc/gl-switch.d/vlan-qos.sh
 
 # Upgrade protection
-cat /etc/sysupgrade.conf.d/glinet-qos.conf
+cat /lib/upgrade/keep.d/glinet-qos
 ```
 
 **Fix**: Run setup wizard with persistence enabled or manually:
@@ -137,7 +155,7 @@ Fixed in 1.1.0. busybox `read -p` accepts the flag and prints nothing, so an
 older copy asks invisible questions and looks hung. Update the scripts:
 
 ```sh
-sh install.sh --ref v1.1.0
+sh install.sh --ref v1.2.0
 ```
 
 ---
@@ -145,7 +163,8 @@ sh install.sh --ref v1.1.0
 ### `tc: not found` / nothing is shaped
 
 ```sh
-opkg update && opkg install tc-full kmod-sched-cake nftables
+opkg update && opkg install tc-full kmod-sched-cake nftables   # 23.05 / 4.9.x
+apk add tc-full kmod-sched-cake nftables                       # 25.12 / 4.11
 ```
 
 `tc-tiny` has no `fw` filter, so fwmark classification needs `tc-full`. The engine
@@ -173,7 +192,7 @@ installed. Check the ref exists and that you are not behind a proxy that rewrite
 content:
 
 ```sh
-sh install.sh --ref v1.1.0 --dry-run
+sh install.sh --ref v1.2.0 --dry-run
 ```
 
 ---

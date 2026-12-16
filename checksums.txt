@@ -1,2 +1,2 @@
-884de0328662cd34fd0cb385fdde1c15f9e756d9ff09edad7c0344c55cf0fc0f  glinet-vlan-qos.sh
-5d11543e1c7c1cb2c4abf0ceaf5ce043932fc899625e35527c9393fab421cc71  glinet-vlan-qos-setup.sh
+8b5667996603445271cb9f09678d0bbe804a1bcac9900d83e58f1c03a8f66dad  glinet-vlan-qos.sh
+356ac66c4573231c796d33e4e40a9c1b574061948c658532e69ce4fa2338737c  glinet-vlan-qos-setup.sh

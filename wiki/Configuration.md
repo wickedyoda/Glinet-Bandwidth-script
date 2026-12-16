@@ -10,7 +10,12 @@ QOS_MODEL=flint3      # flint2, flint3, flint3e, flint4, slate7, slate7pro, bery
 PERSISTENT=1          # 0 = no hooks, 1 = rc.local + gl-switch.d + sysupgrade
 WAN_BW_UP=94000       # upload ceiling in kbps
 CAKE_ENABLE=1
+# QOS_OVERRIDE_VENDOR=1  # replace the vendor SQM/QoS qdiscs on 4.11 instead of refusing
 ```
+
+`QOS_OVERRIDE_VENDOR=1` is the only way `start` will delete a root qdisc it did
+not create. Without it, vendor SQM or QoS on firmware 4.11 makes `start` refuse
+and exit non-zero.
 
 ## Per-bridge ceilings
 
